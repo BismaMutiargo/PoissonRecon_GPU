@@ -16,6 +16,7 @@
 #include "thrust/scan.h"
 #include "thrust/sort.h"
 #include "thrust/copy.h"
+#include "thrust/execution_policy.h"
 #include "Hash.cuh"
 #include "PPolynomial.cuh"
 #include "FunctionData.cuh"
@@ -373,10 +374,14 @@ __host__ void pipelineUniqueNode_D_1(OctNode *uniqueNode_D,int *nodeAddress_D,in
     dim3 grid=(32,32);
     dim3 block=(32,32);
     parallelSet0xff<<<grid,block>>>(uniqueNode_D_1,uniqueCount_D_1);
+    getLastCudaError("parallelSet0xff kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
     generateNodeKeyIndexHash<<<grid,block>>>(uniqueNode_D,nodeAddress_D,uniqueCount_D,depthD,keyIndexHash);
-    cudaDeviceSynchronize();
+    getLastCudaError("generateNodeKeyIndexHash kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
     generateUniqueNodeArrayD_1<<<grid,block>>>(NodeArray_D,allNodeNums_D,keyIndexHash,depthD,uniqueNode_D_1,uniqueNode_D_1_Idx_To_NodeArray_D_Idx);
-    cudaDeviceSynchronize();
+    getLastCudaError("generateUniqueNodeArrayD_1 kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
     destroy_hashtable(keyIndexHash);
 }
 
@@ -392,7 +397,8 @@ __host__ void pipelineNodeAddress_D_1(OctNode *uniqueNode_D_1,int uniqueCount_D_
 //    CHECK(cudaMalloc((int **)&NodeAddress_D_1,nByte));
 //    CHECK(cudaMemset(NodeAddress_D_1,0,nByte));
     generateNodeNumsD_1<<<grid,block>>>(uniqueNode_D_1, NodeNums_D_1, uniqueCount_D_1, depthD-1);
-    cudaDeviceSynchronize();
+    getLastCudaError("generateNodeNumsD_1 kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     thrust::device_ptr<int> NodeNums_D_1_ptr=thrust::device_pointer_cast<int>(NodeNums_D_1);
     thrust::device_ptr<int> NodeAddress_D_1_ptr=thrust::device_pointer_cast<int>(NodeAddress_D_1);
@@ -587,7 +593,8 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
     dim3 grid=(32,32);
     dim3 block=(32,32);
     generateCode<<<grid,block>>>(samplePoints_d,key,count);
-    cudaDeviceSynchronize();
+    getLastCudaError("generateCode kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     long long *key_backup=NULL;
     CHECK(cudaMalloc((long long **)&key_backup, nByte));
@@ -609,12 +616,17 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
     KeyValue* count_hashTable=create_hashtable();
 
     generateStartHash<<<grid,block>>>(key, start_hashTable,count);
+    getLastCudaError("generateStartHash kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
     generateCountHash<<<grid,block>>>(key, count_hashTable,count);
+    getLastCudaError("generateCountHash kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
 
     /**     Step 4: find the unique nodes       */
     generateMark<<<grid,block>>>(key,count);
-    cudaDeviceSynchronize();
+    getLastCudaError("generateMark kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
     long long *uniqueCode=NULL;
     CHECK(cudaMalloc((long long **)&uniqueCode,sizeof(long long) * count));
     thrust::device_ptr<long long> uniqueCode_ptr=thrust::device_pointer_cast<long long>(uniqueCode);
@@ -635,7 +647,8 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
 //    CHECK(cudaMemset(OriginIdx,-1,nByte));
     initUniqueNode<<<grid,block>>>(uniqueCode,start_hashTable,count_hashTable,
                                                    OriginIdx,uniqueNode,uniqueCount_h);
-    cudaDeviceSynchronize();
+    getLastCudaError("initUniqueNode kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     destroy_hashtable(start_hashTable);
     destroy_hashtable(count_hashTable);
@@ -651,7 +664,8 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
     CHECK(cudaMemset(nodeAddress,0,nByte));
 
     generateNodeNums<<<grid,block>>>(uniqueCode,nodeNums,uniqueCount_h,maxDepth_h);
-    cudaDeviceSynchronize();
+    getLastCudaError("generateNodeNums kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     cudaFree(uniqueCode);
 
@@ -678,10 +692,13 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
     CHECK(cudaMalloc((int**)&PointToNodeArrayD,nByte));
     CHECK(cudaMemset(PointToNodeArrayD,-1,nByte));
     generateNodeArrayD<<<grid,block>>>(OriginIdx,uniqueNode,nodeAddress,PointToNodeArrayD,NodeArrayD,uniqueCount_h);
-    cudaDeviceSynchronize();
+    getLastCudaError("generateNodeArrayD kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
     initNodeArrayD_DIdxDnum<<<grid,block>>>(NodeArrayD,allNodeNums);
+    getLastCudaError("initNodeArrayD_DIdxDnum kernel launch");
     processPointToNodeArrayD<<<grid,block>>>(PointToNodeArrayD,count);
-    cudaDeviceSynchronize();
+    getLastCudaError("processPointToNodeArrayD kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
 
 //    OctNode *a=(OctNode *)malloc(sizeof(OctNode)*allNodeNums);
@@ -742,7 +759,8 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
 
             // update NodeArray_D's parent in this global function
             generateNodeArrayD_1<<<grid, block>>>(uniqueNode_D_1, NodeAddress_D_1, NodeArray_D_1, uniqueCount_D_1, depthD,uniqueNode_D_1_Idx_To_NodeArray_D_Idx,NodeArray_D);
-            cudaDeviceSynchronize();
+            getLastCudaError("generateNodeArrayD_1 kernel launch");
+            checkCudaErrors(cudaDeviceSynchronize());
         }else{
             // D=1, D_1=0
             // the parent of NodeArray_D = 0, don't need to update
@@ -793,10 +811,12 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
 
     NodeArray_sz=(BaseAddressArray_h[maxDepth_h]+NodeArrayCount_h[maxDepth_h]);
     updateParentChildren<<<grid,block>>>(BaseAddressArray_d,NodeArray,NodeArray_sz);
-    cudaDeviceSynchronize();
+    getLastCudaError("updateParentChildren kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     updateEmptyNodeInfo<<<grid,block>>>(BaseAddressArray_d,NodeArray,NodeArray_sz);
-    cudaDeviceSynchronize();
+    getLastCudaError("updateEmptyNodeInfo kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     cudaFree(BaseAddressArray_d);
 
@@ -810,7 +830,8 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
 
     for(int depth=1;depth<=maxDepth_h;++depth){
         computeNeighbor<<<grid,block>>>(NodeArray,BaseAddressArray_h[depth],BaseAddressArray_h[depth]+NodeArrayCount_h[depth],depth);
-        cudaDeviceSynchronize();
+        getLastCudaError("computeNeighbor kernel launch");
+        checkCudaErrors(cudaDeviceSynchronize());
     }
 
 //    OctNode *a=(OctNode *)malloc(sizeof(OctNode)*NodeArray_sz);
@@ -1254,10 +1275,11 @@ __host__ void LaplacianIteration(int *BaseAddressArray_h, int *NodeArrayCount_h,
 //        CHECK(cudaMemset(val,0,nByte));
 
         GenerateSingleNodeLaplacian<<<grid,block>>>(dot_F_F,dot_F_D2F,
-                                                    EncodedNodeIdxInFunction,NodeArray,
-                                                    BaseAddressArray_h[i],BaseAddressArray_h[i]+nowDepthNodesNum,
-                                                    rowCount + 1,colIdx,val);
-        cudaDeviceSynchronize();
+                                EncodedNodeIdxInFunction,NodeArray,
+                                BaseAddressArray_h[i],BaseAddressArray_h[i]+nowDepthNodesNum,
+                                rowCount + 1,colIdx,val);
+        getLastCudaError("GenerateSingleNodeLaplacian kernel launch");
+        checkCudaErrors(cudaDeviceSynchronize());
 
 
         thrust::device_ptr<int> rowCount_ptr=thrust::device_pointer_cast<int>(rowCount);
@@ -1673,6 +1695,12 @@ __global__ void maintainVertexNodePointerNonAtomic(VertexNode *VertexArray,int V
                     }else{
                         idx+=3;
                     }
+                }
+                // debug: log any writes targeting node 0 to trace origin of bad indices
+                if(neigh[k] == 0){
+                    printf("DEBUG: write NodeArray[0].vertices[%d] = %d (owner=%d, vertex=%d, pos=%f %f %f)\n",
+                           idx, i+1, owner, i+1,
+                           vertexPos.coords[0], vertexPos.coords[1], vertexPos.coords[2]);
                 }
                 NodeArray[neigh[k]].vertices[idx] = i+1;
             }
@@ -2955,7 +2983,7 @@ __global__ void maintainFaceNodePointer(FaceNode *FaceArray,int FaceArray_sz,
 }
 
 __global__ void ProcessLeafNodesAtOtherDepth(OctNode *NodeArray,int left,int right,
-                                             VertexNode *VertexArray, float *vvalue,
+                                             VertexNode *VertexArray, int VertexArray_sz, float *vvalue,
                                              int *hasSurfaceIntersection)
 {
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
@@ -2965,20 +2993,34 @@ __global__ void ProcessLeafNodesAtOtherDepth(OctNode *NodeArray,int left,int rig
     for(int i=offset;i<right;i+=stride){
         OctNode nowNode = NodeArray[i];
         int hasTri=0;
-        int sign = (vvalue[nowNode.vertices[0]-1] < 0 )? -1:1;
-        for(int j=1;j<8;++j){
-            if(sign * vvalue[nowNode.vertices[j]-1] < 0) {
-                hasTri=1;
-                break;
+        // Guard vertex indices to avoid out-of-bounds reads: indices are 1-based
+        int v0 = nowNode.vertices[0];
+        if(v0 > 0 && v0 <= VertexArray_sz){
+            int sign = (vvalue[v0-1] < 0 )? -1:1;
+            for(int j=1;j<8;++j){
+                int vj = nowNode.vertices[j];
+                if(vj > 0 && vj <= VertexArray_sz){
+                    if(sign * vvalue[vj-1] < 0) {
+                        hasTri=1;
+                        break;
+                    }
+                }
             }
+        } else {
+            // invalid vertex indices — treat as no triangle and continue
+            hasTri = 0;
         }
         NodeArray[i].hasTriangle=hasTri;
 
         int hasIntersection=0;
         for(int j=0;j<6;++j){
-            if(hasSurfaceIntersection[nowNode.faces[j]-1]){
-                hasIntersection=1;
-                break;
+            int fj = nowNode.faces[j];
+            if(fj > 0){
+                // face indices are 1-based; assume hasSurfaceIntersection length equals FaceArray_sz on host
+                if(hasSurfaceIntersection[fj-1]){
+                    hasIntersection=1;
+                    break;
+                }
             }
         }
         NodeArray[i].hasIntersection=hasIntersection;
@@ -3249,7 +3291,8 @@ int main() {
 //    char outName[]="/home/davidxu/horse.ply";
 
     char fileName[]="/home/davidxu/bunny.points.ply";
-    char outName[]="/home/davidxu/bunny.ply";
+    // char outName[]="/home/davidxu/bunny.ply";
+    char outName[] = "/home/bismasimtech/Desktop/bunny.ply";
 
 //    char fileName[]="/home/davidxu/eagle.points.ply";
 //    char outName[]="/home/davidxu/eagle.ply";
@@ -3276,6 +3319,19 @@ int main() {
                            samplePoints_d,sampleNormals_d,PointToNodeArrayD,NodeArray );
 
     printf("NodeArray_sz:%d\n",NodeArray_sz);
+
+    // Quick Thrust sanity test
+    {   int _curDev=-1, _devCount=0; cudaGetDevice(&_curDev); cudaGetDeviceCount(&_devCount);
+        printf("DEBUG: Thrust sanity test start device=%d device_count=%d\n", _curDev, _devCount);
+    }
+    try {
+        thrust::device_vector<int> tv(16);
+        thrust::fill(tv.begin(), tv.end(), 1);
+        int s = thrust::reduce(tv.begin(), tv.end(), 0);
+        printf("DEBUG: Thrust sanity reduce result=%d\n", s);
+    } catch(thrust::system_error &e) {
+        fprintf(stderr, "THRUST SANITY ERROR: %s\n", e.what());
+    }
 
 //    outputDeviceArray<<<1,1>>>(PointToNodeArrayD,20);
 //    cudaDeviceSynchronize();
@@ -3366,11 +3422,17 @@ int main() {
     CHECK(cudaMemset(VectorField,0,nByte));
 
     double st=cpuSecond();
-    dim3 grid=(32,32);
-    dim3 block(32,32);
+    // Use smaller per-block thread count to reduce register/shared-memory pressure
+    const int tpx = 16; // threads per block in x
+    const int tpy = 16; // threads per block in y (tpx*tpy = 256)
+    const int threadsPerBlock = tpx * tpy;
+    int blocks = (NodeArray_sz + threadsPerBlock - 1) / threadsPerBlock;
+    dim3 grid(blocks, 1);
+    dim3 block(tpx, tpy);
     computeVectorField<<<grid,block>>>(BaseFunctionMaxDepth_d,samplePoints_d,sampleNormals_d,
                                        NodeArray,BaseAddressArray[maxDepth_h],NodeArray_sz,VectorField);
-    cudaDeviceSynchronize();
+    getLastCudaError("computeVectorField kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
 //    outputDeviceArray<<<1,1>>>(VectorField,200);
 //    cudaDeviceSynchronize();
@@ -3391,7 +3453,8 @@ int main() {
     precomputeEncodedFunctionIdxOfNode<<<grid,block>>>(BaseAddressArray_d,
                                                        NodeArray, NodeArray_sz,
                                                        EncodedNodeIdxInFunction);
-    cudaDeviceSynchronize();
+    getLastCudaError("precomputeEncodedFunctionIdxOfNode kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
     double mid2=cpuSecond();
     printf("Precompute Function index of node takes:%lfs\n",mid2-mid1);
 
@@ -3401,7 +3464,8 @@ int main() {
                                                        NodeArray, BaseAddressArray[5],BaseAddressArray[maxDepth_h]+NodeArrayCount_h[maxDepth_h],
                                                        VectorField, dot_F_DF,
                                                        Divergence);
-    cudaDeviceSynchronize();
+    getLastCudaError("computeEncodedFinerNodesDivergence kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
 //    float *Divergence_h=(float *)malloc(sizeof(float)*NodeArray_sz);
 //    cudaMemcpy(Divergence_h,Divergence,sizeof(float)*NodeArray_sz,cudaMemcpyDeviceToHost);
@@ -3422,7 +3486,8 @@ int main() {
             CHECK(cudaMalloc((int**)&coverNums,sizeof(int) * 28));
             CHECK(cudaMemset(coverNums,0,sizeof(int) * 28));
             computeCoverNums<<<1,1>>>(NodeArray,j,coverNums);
-            cudaDeviceSynchronize();
+            getLastCudaError("computeCoverNums kernel launch");
+            checkCudaErrors(cudaDeviceSynchronize());
             int coverNums_h[28];
             CHECK(cudaMemcpy(coverNums_h,coverNums,sizeof(int) * 28,cudaMemcpyDeviceToHost));
 //            printf("%d,%d\n",j,coverNums_h);
@@ -3438,18 +3503,43 @@ int main() {
             CHECK(cudaMemset(DIdxArray,0,nByte));
 
             generateDIdxArray<<<grid,block>>>(NodeArray,j,coverNums,DIdxArray);
-            cudaDeviceSynchronize();
+            getLastCudaError("generateDIdxArray kernel launch");
+            checkCudaErrors(cudaDeviceSynchronize());
 
             computeEncodedCoarserNodesDivergence<<<grid,block>>>(DIdxArray, coverNums_h[27], BaseAddressArray_d,
                                                                  EncodedNodeIdxInFunction,
                                                                  VectorField, dot_F_DF,
                                                                  j, divg);
-            cudaDeviceSynchronize();
-            thrust::device_ptr<float> divg_ptr=thrust::device_pointer_cast<float>(divg);
-            float val=thrust::reduce(divg_ptr,divg_ptr+coverNums_h[27]);
-            cudaDeviceSynchronize();
-
-            CHECK(cudaMemcpy(Divergence+j,&val,sizeof(float),cudaMemcpyHostToDevice));
+            getLastCudaError("computeEncodedCoarserNodesDivergence kernel launch");
+            checkCudaErrors(cudaDeviceSynchronize());
+                        thrust::device_ptr<float> divg_ptr=thrust::device_pointer_cast<float>(divg);
+                        { int _curDev=-1, _devCount=0; cudaGetDevice(&_curDev); cudaGetDeviceCount(&_devCount); 
+                            checkCudaErrors(cudaSetDevice(_curDev));
+                            printf("DEBUG: before thrust::reduce(divg) device=%d device_count=%d coverNums=%d\n", _curDev, _devCount, coverNums_h[27]); 
+                            cudaPointerAttributes _pat; cudaError_t _perr = cudaPointerGetAttributes(&_pat, (void*)divg);
+                              if(_perr==cudaSuccess) {
+                                  printf("DEBUG: divg pointer attributes: device=%d type=%d\n", _pat.device, (int)_pat.type);
+                              } else {
+                                    printf("DEBUG: cudaPointerGetAttributes failed: %d\n", _perr);
+                            }
+                        }
+                        // Sum on host to avoid Thrust issues seen on some systems
+                        cudaDeviceSynchronize();
+                        {
+                            int _n = coverNums_h[27];
+                            float *tmp_h = (float*)malloc(sizeof(float) * _n);
+                            if(tmp_h){
+                                CHECK(cudaMemcpy(tmp_h, divg, sizeof(float) * _n, cudaMemcpyDeviceToHost));
+                                float val_h = 0.0f;
+                                for(int _i=0; _i<_n; ++_i) val_h += tmp_h[_i];
+                                free(tmp_h);
+                                CHECK(cudaMemcpy(Divergence+j, &val_h, sizeof(float), cudaMemcpyHostToDevice));
+                            } else {
+                                // fallback to device reduce if malloc fails
+                                float val=thrust::reduce(thrust::cuda::par, divg_ptr,divg_ptr+coverNums_h[27], 0.0f);
+                                CHECK(cudaMemcpy(Divergence+j,&val,sizeof(float),cudaMemcpyHostToDevice));
+                            }
+                        }
 
             cudaFree(coverNums);
             cudaFree(DIdxArray);
@@ -3488,10 +3578,14 @@ int main() {
                                                          NodeArray,d_x,
                                                          EncodedNodeIdxInFunction,baseFunctions_d,
                                                          pointValue);
-    cudaDeviceSynchronize();
+    getLastCudaError("calculatePointsImplicitFunctionValue kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
-    thrust::device_ptr<float> pointValue_ptr=thrust::device_pointer_cast<float>(pointValue);
-    float isoValue=thrust::reduce(pointValue_ptr,pointValue_ptr+count);
+        thrust::device_ptr<float> pointValue_ptr=thrust::device_pointer_cast<float>(pointValue);
+        { int _curDev=-1, _devCount=0; cudaGetDevice(&_curDev); cudaGetDeviceCount(&_devCount); 
+            checkCudaErrors(cudaSetDevice(_curDev));
+            printf("DEBUG: before thrust::reduce(pointValue) device=%d device_count=%d count=%d\n", _curDev, _devCount, count); }
+        float isoValue=thrust::reduce(thrust::cuda::par, pointValue_ptr,pointValue_ptr+count, 0.0f);
     cudaDeviceSynchronize();
     isoValue/=count;
 
@@ -3511,7 +3605,8 @@ int main() {
 
     precomputeDepthAndCenter<<<grid,block>>>(BaseAddressArray_d,NodeArray,NodeArray_sz,
                                              DepthBuffer,CenterBuffer);
-    cudaDeviceSynchronize();
+    getLastCudaError("precomputeDepthAndCenter kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
 
 
@@ -3525,7 +3620,8 @@ int main() {
     initVertexOwner<<<grid,block>>>(NodeArray,0,NodeArray_sz,
                                     preVertexArray,
                                     DepthBuffer,CenterBuffer);
-    cudaDeviceSynchronize();
+    getLastCudaError("initVertexOwner kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     VertexNode *VertexArray=NULL;
 //    nByte = 1ll * sizeof(VertexNode) * 8 * NodeArray_sz;
@@ -3796,8 +3892,45 @@ int main() {
 
     // ----------------------------------------------------
 
+    // Validate NodeArray indices before launching the kernel to catch invalid entries early
+    // NOTE: `NodeArray` is a device pointer — copy a small host-side chunk before inspecting.
+    {
+        int badCount = 0;
+        int maxCheck = 10;
+        int numToHost = BaseAddressArray[maxDepth_h];
+        if(numToHost > 1000) numToHost = 1000; // cap copy size for speed/safety
+        OctNode *NodeArray_h = (OctNode*)malloc(sizeof(OctNode) * numToHost);
+        if(NodeArray_h){
+            CHECK(cudaMemcpy(NodeArray_h, NodeArray, sizeof(OctNode) * numToHost, cudaMemcpyDeviceToHost));
+            for(int ii=0; ii<numToHost && badCount < maxCheck; ++ii){
+                OctNode n = NodeArray_h[ii];
+                for(int v=0; v<8; ++v){
+                    int vid = n.vertices[v];
+                    if(vid <= 0){
+                        printf("DEBUG: NodeArray[%d] has invalid vertex index %d\n", ii, vid);
+                        ++badCount;
+                        break;
+                    }
+                }
+                for(int f=0; f<6 && badCount < maxCheck; ++f){
+                    int fid = n.faces[f];
+                    if(fid <= 0){
+                        // faces may be 0 if uninitialized; print once
+                        printf("DEBUG: NodeArray[%d] has face index %d\n", ii, fid);
+                        ++badCount;
+                        break;
+                    }
+                }
+            }
+            free(NodeArray_h);
+        } else {
+            printf("DEBUG: failed to allocate host buffer for NodeArray validation\n");
+        }
+        if(badCount>0) printf("DEBUG: Found %d suspicious NodeArray entries (checked up to %d)\n", badCount, numToHost);
+    }
+
     ProcessLeafNodesAtOtherDepth<<<grid,block>>>(NodeArray,0,BaseAddressArray[maxDepth_h],
-                                                 VertexArray,vvalue,
+                                                 VertexArray, VertexArray_sz, vvalue,
                                                  hasSurfaceIntersection);
     cudaDeviceSynchronize();
 
@@ -3854,7 +3987,10 @@ int main() {
 
     thrust::device_ptr<int> SubdivideDepthNum_ptr = thrust::device_pointer_cast<int>(SubdivideDepthNum);
     for(int i=0;i<=maxDepth_h;++i){
-        SubdivideDepthCount[i]=thrust::reduce(SubdivideDepthNum_ptr + i*SubdivideNum,SubdivideDepthNum_ptr + (i+1)*SubdivideNum);
+                { int _curDev=-1, _devCount=0; cudaGetDevice(&_curDev); cudaGetDeviceCount(&_devCount); 
+                    checkCudaErrors(cudaSetDevice(_curDev));
+                    printf("DEBUG: before thrust::reduce(SubdivideDepthNum) device=%d device_count=%d i=%d SubdivideNum=%d\n", _curDev, _devCount, i, SubdivideNum); }
+        SubdivideDepthCount[i]=thrust::reduce(thrust::cuda::par, SubdivideDepthNum_ptr + i*SubdivideNum,SubdivideDepthNum_ptr + (i+1)*SubdivideNum, 0);
     }
     cudaDeviceSynchronize();
 
@@ -4223,14 +4359,20 @@ int main() {
         cudaDeviceSynchronize();
 
         thrust::device_ptr<int> fixedDepthNums_ptr = thrust::device_pointer_cast<int>(fixedDepthNums);
-        int rebuildNums = thrust::reduce(fixedDepthNums_ptr, fixedDepthNums_ptr + finerSubdivideNum * maxDepth_h);
+                { int _curDev=-1, _devCount=0; cudaGetDevice(&_curDev); cudaGetDeviceCount(&_devCount); 
+                    checkCudaErrors(cudaSetDevice(_curDev));
+                    printf("DEBUG: before thrust::reduce(fixedDepthNums) device=%d device_count=%d range=%d\n", _curDev, _devCount, finerSubdivideNum * maxDepth_h); }
+                int rebuildNums = thrust::reduce(thrust::cuda::par, fixedDepthNums_ptr, fixedDepthNums_ptr + finerSubdivideNum * maxDepth_h, 0);
         cudaDeviceSynchronize();
 
         int depthNodeCount[maxDepth_h + 1];
         depthNodeCount[0] = 0;
         for (int depth = 1; depth <= maxDepth_h; ++depth) {
-            depthNodeCount[depth] = thrust::reduce(fixedDepthNums_ptr + (depth - 1) * finerSubdivideNum,
-                                                   fixedDepthNums_ptr + depth * finerSubdivideNum);
+                        { int _curDev=-1, _devCount=0; cudaGetDevice(&_curDev); cudaGetDeviceCount(&_devCount); 
+                            checkCudaErrors(cudaSetDevice(_curDev));
+                            printf("DEBUG: before thrust::reduce(fixedDepthNums partial) device=%d device_count=%d depth=%d\n", _curDev, _devCount, depth); }
+                        depthNodeCount[depth] = thrust::reduce(thrust::cuda::par, fixedDepthNums_ptr + (depth - 1) * finerSubdivideNum,
+                            fixedDepthNums_ptr + depth * finerSubdivideNum, 0);
         }
         cudaDeviceSynchronize();
 
@@ -4563,7 +4705,15 @@ int main() {
     double mid15 = cpuSecond();
     printf("GPU processing finer subdivide nodes takes %lfs\n",mid15-mid14);
 
-    PlyWriteTriangles(outName,&mesh, PLY_ASCII,center,scale,NULL,0);
+    // Print number of triangles created so far
+    printf("DEBUG: total triangles so far: %d\n", mesh.triangleCount());
+
+    int ply_ret = PlyWriteTriangles(outName,&mesh, PLY_ASCII,center,scale,NULL,0);
+    if(!ply_ret){
+        printf("ERROR: PlyWriteTriangles failed to open or write %s\n", outName);
+    } else {
+        printf("PlyWriteTriangles succeeded: wrote %d triangles to %s\n", mesh.triangleCount(), outName);
+    }
 
     double mid16 = cpuSecond();
     printf("Output ply files takes %lfs\n",mid16-mid15);

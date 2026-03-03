@@ -1,0 +1,11 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "build and run GPU_PoissonRecon",
+			"type": "shell",
+			"command": "cmake .. && make -j && CUDA_VISIBLE_DEVICES=0 ./GPU_PoissonRecon",
+			"isBackground": false
+		}
+	]
+}

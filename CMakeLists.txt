@@ -10,7 +10,7 @@ set(CMAKE_CUDA_STANDARD 14)
 
 #set(CMAKE_CUDA_FLAGS "--expt-extended-lambda")
 
-find_package(CUDA 11.7 REQUIRED)
+find_package(CUDA REQUIRED)
 
 add_executable(GPU_PoissonRecon main.cu
         CmdLineParser.cuh CmdLineParser.inl CmdLineParser.cu
@@ -34,4 +34,5 @@ set_target_properties(GPU_PoissonRecon PROPERTIES
 
 target_link_libraries( GPU_PoissonRecon ${CUDA_cusparse_LIBRARY} ${CUDA_cusolver_LIBRARY} ${CUDA_cublas_LIBRARY})
 
-target_compile_options(GPU_PoissonRecon PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_80>)
+target_compile_options(GPU_PoissonRecon PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_120>)
+        
