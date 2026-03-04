@@ -4,6 +4,8 @@ set(CMAKE_CUDA_COMPILER "/usr/local/cuda/bin/nvcc")
 
 project(GPU_PoissonRecon LANGUAGES CXX CUDA)
 
+set(MAX_DEPTH 9 CACHE STRING "Compile-time octree depth")
+
 #include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 set(CMAKE_CUDA_STANDARD 14)
@@ -33,6 +35,8 @@ set_target_properties(GPU_PoissonRecon PROPERTIES
         CUDA_SEPARABLE_COMPILATION ON)
 
 target_link_libraries( GPU_PoissonRecon ${CUDA_cusparse_LIBRARY} ${CUDA_cusolver_LIBRARY} ${CUDA_cublas_LIBRARY})
+
+target_compile_definitions(GPU_PoissonRecon PRIVATE MAX_DEPTH=${MAX_DEPTH})
 
 target_compile_options(GPU_PoissonRecon PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_120>)
         
