@@ -1,6 +1,10 @@
 #include <cstdio>
 #include <bitset>
 #include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <limits>
+#include <string>
 #include <vector>
 #include <unordered_map>
 #include "Geometry.cuh"
@@ -67,7 +71,7 @@ __global__ void outputDeviceArray(float *d_addr,int size) {
 //__constant__ float ROUND_EPS=float(1e-5);
 #define ROUND_EPS float(1e-5)
 //__constant__ int maxDepth=9;
-#define maxDepth 8
+#define maxDepth 9
 //__constant__ int markOffset=31;
 #define markOffset 31
 //__constant__ int resolution=1023;
@@ -102,6 +106,226 @@ __constant__ int LUTchild[8][27]={
 const int markOffset_h=31;
 const int maxDepth_h=maxDepth;
 #define normalize 0
+
+struct RuntimeOptions {
+    std::string inputPath = "/home/bismasimtech/Downloads/engine/cloudply3.ply";
+    std::string outputPath = "/home/bismasimtech/Downloads/engine/bunny_2.ply";
+    float scaleFactor = 1.25f;
+    bool noSubdivide = false;
+    bool clampDx = false;
+    float clampDxAbs = 0.0f;
+    bool clampField = false;
+    float clampFieldAbs = 0.0f;
+    int smoothSolutionPasses = 0;
+    float smoothSolutionBlend = 0.25f;
+    int smoothFieldPasses = 0;
+    float smoothFieldBlend = 0.35f;
+    int requestedDepth = maxDepth_h;
+};
+
+struct DeviceArrayStats {
+    float minValue = 0.0f;
+    float maxValue = 0.0f;
+    double meanValue = 0.0;
+    int nanCount = 0;
+    int infCount = 0;
+    int clampCount = 0;
+};
+
+static void PrintUsage(const char* program) {
+    printf("Usage: %s [options]\n", program);
+    printf("  --input <path>            Input point cloud file\n");
+    printf("  --output <path>           Output PLY file\n");
+    printf("  --scale <float>           Bounding-box padding scale factor (default 1.25)\n");
+    printf("  --depth <int>             Requested depth. Current binary is compiled for depth %d\n", maxDepth_h);
+    printf("  --no-subdivide            Export only the base extraction mesh\n");
+    printf("  --clamp-solution <float>  Clamp |d_x| to this value after CG\n");
+    printf("  --clamp-field <float>     Clamp implicit field values before extraction\n");
+    printf("  --smooth-solution-passes <int>  Number of finest-level d_x smoothing passes\n");
+    printf("  --smooth-solution-blend <float> Blend for d_x smoothing in [0,1]\n");
+    printf("  --smooth-field-passes <int>     Number of local vvalue smoothing passes\n");
+    printf("  --smooth-field-blend <float>    Blend for vvalue smoothing in [0,1]\n");
+    printf("  --help                    Show this message\n");
+}
+
+static bool ParseIntArg(const char* text, int& out) {
+    if(!text || !*text) return false;
+    char* end = NULL;
+    long value = strtol(text, &end, 10);
+    if(!end || *end) return false;
+    out = int(value);
+    return true;
+}
+
+static bool ParseFloatArg(const char* text, float& out) {
+    if(!text || !*text) return false;
+    char* end = NULL;
+    float value = strtof(text, &end);
+    if(!end || *end) return false;
+    out = value;
+    return true;
+}
+
+static bool ParseArgs(int argc, char** argv, RuntimeOptions& options) {
+    for(int i=1;i<argc;++i){
+        const char* arg = argv[i];
+        if(!strcmp(arg, "--help")){
+            PrintUsage(argv[0]);
+            return false;
+        } else if(!strcmp(arg, "--input")){
+            if(i+1 >= argc){
+                fprintf(stderr, "--input requires a path\n");
+                return false;
+            }
+            options.inputPath = argv[++i];
+        } else if(!strcmp(arg, "--output")){
+            if(i+1 >= argc){
+                fprintf(stderr, "--output requires a path\n");
+                return false;
+            }
+            options.outputPath = argv[++i];
+        } else if(!strcmp(arg, "--scale")){
+            if(i+1 >= argc || !ParseFloatArg(argv[++i], options.scaleFactor)){
+                fprintf(stderr, "--scale requires a float\n");
+                return false;
+            }
+        } else if(!strcmp(arg, "--depth")){
+            if(i+1 >= argc || !ParseIntArg(argv[++i], options.requestedDepth)){
+                fprintf(stderr, "--depth requires an integer\n");
+                return false;
+            }
+            if(options.requestedDepth != maxDepth_h){
+                fprintf(stderr, "This binary is compiled with maxDepth=%d. Rebuild to change depth.\n", maxDepth_h);
+                return false;
+            }
+        } else if(!strcmp(arg, "--no-subdivide")){
+            options.noSubdivide = true;
+        } else if(!strcmp(arg, "--clamp-solution")){
+            if(i+1 >= argc || !ParseFloatArg(argv[++i], options.clampDxAbs) || options.clampDxAbs <= 0.0f){
+                fprintf(stderr, "--clamp-solution requires a positive float\n");
+                return false;
+            }
+            options.clampDx = true;
+        } else if(!strcmp(arg, "--clamp-field")){
+            if(i+1 >= argc || !ParseFloatArg(argv[++i], options.clampFieldAbs) || options.clampFieldAbs <= 0.0f){
+                fprintf(stderr, "--clamp-field requires a positive float\n");
+                return false;
+            }
+            options.clampField = true;
+        } else if(!strcmp(arg, "--smooth-solution-passes")){
+            if(i+1 >= argc || !ParseIntArg(argv[++i], options.smoothSolutionPasses) || options.smoothSolutionPasses < 0){
+                fprintf(stderr, "--smooth-solution-passes requires a non-negative integer\n");
+                return false;
+            }
+        } else if(!strcmp(arg, "--smooth-solution-blend")){
+            if(i+1 >= argc || !ParseFloatArg(argv[++i], options.smoothSolutionBlend) ||
+               options.smoothSolutionBlend < 0.0f || options.smoothSolutionBlend > 1.0f){
+                fprintf(stderr, "--smooth-solution-blend requires a float in [0,1]\n");
+                return false;
+            }
+        } else if(!strcmp(arg, "--smooth-field-passes")){
+            if(i+1 >= argc || !ParseIntArg(argv[++i], options.smoothFieldPasses) || options.smoothFieldPasses < 0){
+                fprintf(stderr, "--smooth-field-passes requires a non-negative integer\n");
+                return false;
+            }
+        } else if(!strcmp(arg, "--smooth-field-blend")){
+            if(i+1 >= argc || !ParseFloatArg(argv[++i], options.smoothFieldBlend) ||
+               options.smoothFieldBlend < 0.0f || options.smoothFieldBlend > 1.0f){
+                fprintf(stderr, "--smooth-field-blend requires a float in [0,1]\n");
+                return false;
+            }
+        } else {
+            fprintf(stderr, "Unknown argument: %s\n", arg);
+            PrintUsage(argv[0]);
+            return false;
+        }
+    }
+    if(options.scaleFactor <= 0.0f){
+        fprintf(stderr, "--scale must be positive\n");
+        return false;
+    }
+    return true;
+}
+
+static DeviceArrayStats AnalyzeHostArray(float* values,int count,float clampAbs,bool doClamp) {
+    DeviceArrayStats stats;
+    if(count <= 0) return stats;
+    stats.minValue = std::numeric_limits<float>::infinity();
+    stats.maxValue = -std::numeric_limits<float>::infinity();
+    double sum = 0.0;
+    for(int i=0;i<count;++i){
+        float value = values[i];
+        bool changed = false;
+        if(std::isnan(value)){
+            ++stats.nanCount;
+            if(doClamp){
+                value = 0.0f;
+                changed = true;
+            } else {
+                continue;
+            }
+        } else if(!std::isfinite(value)){
+            ++stats.infCount;
+            if(doClamp){
+                value = value > 0.0f ? clampAbs : -clampAbs;
+                changed = true;
+            }
+        }
+        if(doClamp){
+            if(value > clampAbs){
+                value = clampAbs;
+                changed = true;
+            } else if(value < -clampAbs){
+                value = -clampAbs;
+                changed = true;
+            }
+            if(changed){
+                values[i] = value;
+                ++stats.clampCount;
+            }
+        }
+        if(value < stats.minValue) stats.minValue = value;
+        if(value > stats.maxValue) stats.maxValue = value;
+        sum += value;
+    }
+    if(!std::isfinite(stats.minValue)) stats.minValue = 0.0f;
+    if(!std::isfinite(stats.maxValue)) stats.maxValue = 0.0f;
+    stats.meanValue = sum / double(count);
+    return stats;
+}
+
+static DeviceArrayStats AnalyzeDeviceArray(const char* label,float* deviceValues,int count,float clampAbs,bool doClamp) {
+    DeviceArrayStats stats;
+    if(count <= 0 || !deviceValues){
+        printf("%s stats: empty\n", label);
+        return stats;
+    }
+    float* hostValues = (float*)malloc(sizeof(float) * count);
+    if(!hostValues){
+        fprintf(stderr, "failed to allocate host buffer for %s stats\n", label);
+        return stats;
+    }
+    CHECK(cudaMemcpy(hostValues, deviceValues, sizeof(float) * count, cudaMemcpyDeviceToHost));
+    stats = AnalyzeHostArray(hostValues, count, clampAbs, doClamp);
+    if(doClamp){
+        CHECK(cudaMemcpy(deviceValues, hostValues, sizeof(float) * count, cudaMemcpyHostToDevice));
+    }
+    printf("%s stats: min=%f max=%f mean=%f nan=%d inf=%d clamp=%d\n",
+           label, stats.minValue, stats.maxValue, stats.meanValue,
+           stats.nanCount, stats.infCount, stats.clampCount);
+    free(hostValues);
+    return stats;
+}
+
+static int WriteMesh(const char* outName,CoredVectorMeshData& mesh,const Point3D<float>& center,float scale) {
+    int ply_ret = PlyWriteTriangles((char*)outName,&mesh, PLY_ASCII,center,scale,NULL,0);
+    if(ply_ret==0){
+        printf("ERROR: PlyWriteTriangles failed to open or write %s\n", outName);
+    } else {
+        printf("PlyWriteTriangles succeeded: wrote %d triangles to %s\n", mesh.triangleCount(), outName);
+    }
+    return ply_ret;
+}
 
 int LUTparent_h[8][27]={
         {0,1,1,3,4,4,3,4,4,9,10,10,12,13,13,12,13,13,9,10,10,12,13,13,12,13,13},
@@ -371,8 +595,8 @@ __host__ void pipelineUniqueNode_D_1(OctNode *uniqueNode_D,int *nodeAddress_D,in
 //    CHECK(cudaMalloc((OctNode **)&uniqueNode_D_1,nByte));
 //    CHECK(cudaMemset(uniqueNode_D_1,0,nByte));
     KeyValue *keyIndexHash=create_hashtable();
-    dim3 grid=(32,32);
-    dim3 block=(32,32);
+    dim3 grid(32);
+    dim3 block(32);
     parallelSet0xff<<<grid,block>>>(uniqueNode_D_1,uniqueCount_D_1);
     getLastCudaError("parallelSet0xff kernel launch");
     checkCudaErrors(cudaDeviceSynchronize());
@@ -388,8 +612,8 @@ __host__ void pipelineUniqueNode_D_1(OctNode *uniqueNode_D,int *nodeAddress_D,in
 __host__ void pipelineNodeAddress_D_1(OctNode *uniqueNode_D_1,int uniqueCount_D_1,int depthD,
                                       int *&NodeAddress_D_1)
 {
-    dim3 grid=(32,32);
-    dim3 block=(32,32);
+    dim3 grid(32);
+    dim3 block(32);
     int *NodeNums_D_1=NULL;
     long long nByte = 1ll * sizeof(int)*uniqueCount_D_1;
     CHECK(cudaMalloc((int **)&NodeNums_D_1,nByte));
@@ -514,7 +738,7 @@ __global__ void computeNeighbor(OctNode *NodeArray,int left,int right,int depthD
     }
 }
 
-__host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float &scale,int &count,int &NodeArray_sz,
+__host__ void pipelineBuildNodeArray(char *fileName,float scaleFactor,Point3D<float> &center,float &scale,int &count,int &NodeArray_sz,
                                      int NodeArrayCount_h[maxDepth_h+1],int BaseAddressArray_h[maxDepth_h+1], //host
                                      Point3D<float> *&samplePoints_d,Point3D<float> *&sampleNormals_d,int *&PointToNodeArrayD,OctNode *&NodeArray)    //device
 {
@@ -529,8 +753,6 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
     Point3D<float> mx,mn;
 
     scale=1;
-    float scaleFactor=1.25;
-
     double st=cpuSecond();
 
     /**     Step 1: compute bounding box     */
@@ -590,8 +812,8 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
     long long *key=NULL;
     long long nByte = 1ll * sizeof(long long)*count;
     CHECK(cudaMalloc((long long **)&key, nByte));
-    dim3 grid=(32,32);
-    dim3 block=(32,32);
+    dim3 grid(32);
+    dim3 block(32);
     generateCode<<<grid,block>>>(samplePoints_d,key,count);
     getLastCudaError("generateCode kernel launch");
     checkCudaErrors(cudaDeviceSynchronize());
@@ -1248,8 +1470,8 @@ __host__ void LaplacianIteration(int *BaseAddressArray_h, int *NodeArrayCount_h,
                                  float *&d_x)
 {
     float total_time=0.0f;
-    dim3 grid=(32,32);
-    dim3 block(32,32);
+    dim3 grid(32);
+    dim3 block(32);
     long long nByte;
     nByte = 1ll * sizeof(float) * NodeArray_sz;
     CHECK(cudaMallocManaged((float**)&d_x,nByte));
@@ -1493,6 +1715,9 @@ __global__ void initVertexOwner(OctNode *NodeArray,int left,int right,
 #pragma unroll
         for(int j=0;j<8;++j)
             NodeOwnerKey[j]=0x7fffffff;
+#pragma unroll
+        for(int j=0;j<8;++j)
+            NodeOwnerIdx[j]=-1;
         for(int j=0;j<8;++j){
             for(int k=0;k<27;++k){
                 if(neigh[k] != -1 && SquareDistance(vertexPos[j],neighCenter[k]) < Widthsq){
@@ -1557,6 +1782,9 @@ __global__ void initSubdivideVertexOwner(int NodeArray_sz,
 #pragma unroll
         for(int j=0;j<8;++j)
             NodeOwnerKey[j]=0x7fffffff;
+#pragma unroll
+        for(int j=0;j<8;++j)
+            NodeOwnerIdx[j]=-1;
         for(int j=0;j<8;++j){
             for(int k=0;k<27;++k){
                 if(neigh[k] != -1 && SquareDistance(vertexPos[j],neighCenter[k]) < Widthsq){
@@ -1624,6 +1852,9 @@ __global__ void initSubdivideVertexOwner(int NodeArray_sz,
 #pragma unroll
         for(int j=0;j<8;++j)
             NodeOwnerKey[j]=0x7fffffff;
+#pragma unroll
+        for(int j=0;j<8;++j)
+            NodeOwnerIdx[j]=-1;
         for(int j=0;j<8;++j){
             for(int k=0;k<27;++k){
                 if(neigh[k] != -1 && SquareDistance(vertexPos[j],neighCenter[k]) < Widthsq){
@@ -1820,6 +2051,68 @@ __global__ void maintainSubdivideVertexNodePointer(VertexNode *VertexArray,int V
     }
 }
 
+__global__ void smoothNodeSolutionAtDepth(OctNode *NodeArray,int left,int right,
+                                          float *src,float *dst,float blend){
+    int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
+    int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
+    int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
+    offset += left;
+    for(int i=offset;i<right;i+=stride){
+        float self = src[i];
+        if(!isfinite(self)){
+            dst[i] = self;
+            continue;
+        }
+        float sum = self;
+        int cnt = 1;
+        for(int j=0;j<27;++j){
+            int neigh = NodeArray[i].neighs[j];
+            if(neigh >= left && neigh < right){
+                float other = src[neigh];
+                if(isfinite(other)){
+                    sum += other;
+                    ++cnt;
+                }
+            }
+        }
+        float avg = sum / cnt;
+        dst[i] = self * (1.0f - blend) + avg * blend;
+    }
+}
+
+__global__ void smoothVertexImplicitFunctionValue(VertexNode *VertexArray,int VertexArray_sz,
+                                                  OctNode *NodeArray,float *src,float *dst,float blend){
+    int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
+    int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
+    int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
+    for(int i=offset;i<VertexArray_sz;i+=stride){
+        float self = src[i];
+        if(!isfinite(self)){
+            dst[i] = self;
+            continue;
+        }
+        int owner = VertexArray[i].ownerNodeIdx;
+        if(owner < 0){
+            dst[i] = self;
+            continue;
+        }
+        float sum = self;
+        int cnt = 1;
+        for(int j=0;j<8;++j){
+            int vidx = NodeArray[owner].vertices[j] - 1;
+            if(vidx >= 0 && vidx < VertexArray_sz){
+                float other = src[vidx];
+                if(isfinite(other)){
+                    sum += other;
+                    ++cnt;
+                }
+            }
+        }
+        float avg = sum / cnt;
+        dst[i] = self * (1.0f - blend) + avg * blend;
+    }
+}
+
 __global__ void initEdgeArray(OctNode *NodeArray,int left,int right,
                               EdgeNode *preEdgeArray,
                               int *DepthBuffer,Point3D<float> *CenterBuffer){
@@ -1870,6 +2163,9 @@ __global__ void initEdgeArray(OctNode *NodeArray,int left,int right,
 #pragma unroll
         for(int j=0;j<12;++j)
             NodeOwnerKey[j]=0x7fffffff;
+#pragma unroll
+        for(int j=0;j<12;++j)
+            NodeOwnerIdx[j]=-1;
         for(int j=0;j<12;++j){
             for(int k=0;k<27;++k){
                 if(neigh[k] != -1 && SquareDistance(edgeCenterPos[j],neighCenter[k]) < Widthsq){
@@ -1944,6 +2240,9 @@ __global__ void initSubdivideEdgeArray(OctNode *SubdivideArray,int left,int righ
 #pragma unroll
         for(int j=0;j<12;++j)
             NodeOwnerKey[j]=0x7fffffff;
+#pragma unroll
+        for(int j=0;j<12;++j)
+            NodeOwnerIdx[j]=-1;
         for(int j=0;j<12;++j){
             for(int k=0;k<27;++k){
                 if(neigh[k] != -1 && SquareDistance(edgeCenterPos[j],neighCenter[k]) < Widthsq){
@@ -2021,6 +2320,9 @@ __global__ void initSubdivideEdgeArray(EasyOctNode *SubdivideArray,int left,int 
 #pragma unroll
         for(int j=0;j<12;++j)
             NodeOwnerKey[j]=0x7fffffff;
+#pragma unroll
+        for(int j=0;j<12;++j)
+            NodeOwnerIdx[j]=-1;
         for(int j=0;j<12;++j){
             for(int k=0;k<27;++k){
                 if(neigh[k] != -1 && SquareDistance(edgeCenterPos[j],neighCenter[k]) < Widthsq){
@@ -2484,7 +2786,7 @@ __device__ int VertexIndex(const int &x,const int &y,const int &z){
 
 __global__ void generateVexNums(EdgeNode *EdgeArray,int EdgeArray_sz,
                                 OctNode *NodeArray,float *vvalue,
-                                int *vexNums)
+                                int VertexArray_sz,int *vexNums)
 {
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
     int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
@@ -2500,6 +2802,7 @@ __global__ void generateVexNums(EdgeNode *EdgeArray,int EdgeArray_sz,
 
         int v1=NodeArray[owner].vertices[idx[0]]-1;
         int v2=NodeArray[owner].vertices[idx[1]]-1;
+        if(v1 < 0 || v1 >= VertexArray_sz || v2 < 0 || v2 >= VertexArray_sz) continue;
         if(vvalue[v1]*vvalue[v2]<=0){
             vexNums[i]=1;
         }
@@ -2568,7 +2871,7 @@ struct validVexNums{
 __global__ void generateTriNums(OctNode *NodeArray,
                                 int left,int right,
                                 float *vvalue,
-                                int *triNums,int *cubeCatagory)
+                                int VertexArray_sz,int *triNums,int *cubeCatagory)
 {
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
     int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
@@ -2578,7 +2881,8 @@ __global__ void generateTriNums(OctNode *NodeArray,
         OctNode nowNode=NodeArray[i];
         int nowCubeCatagory=0;
         for(int j=0;j<8;++j){
-            if(vvalue[nowNode.vertices[j]-1] < 0){
+            int vidx = nowNode.vertices[j]-1;
+            if(vidx >= 0 && vidx < VertexArray_sz && vvalue[vidx] < 0){
                 nowCubeCatagory |= 1<<j;
             }
         }
@@ -2590,7 +2894,7 @@ __global__ void generateTriNums(OctNode *NodeArray,
 __global__ void generateTriNums(EasyOctNode *NodeArray,
                                 int left,int right,
                                 float *vvalue,
-                                int *triNums,int *cubeCatagory)
+                                int VertexArray_sz,int *triNums,int *cubeCatagory)
 {
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
     int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
@@ -2600,7 +2904,8 @@ __global__ void generateTriNums(EasyOctNode *NodeArray,
         EasyOctNode nowNode=NodeArray[i];
         int nowCubeCatagory=0;
         for(int j=0;j<8;++j){
-            if(vvalue[nowNode.vertices[j]-1] < 0){
+            int vidx = nowNode.vertices[j]-1;
+            if(vidx >= 0 && vidx < VertexArray_sz && vvalue[vidx] < 0){
                 nowCubeCatagory |= 1<<j;
             }
         }
@@ -2626,13 +2931,13 @@ __device__ void interpolatePoint(const Point3D<float> &p1,const Point3D<float> &
 
 __global__ void generateIntersectionPoint(EdgeNode *validEdgeArray,int validEdgeArray_sz,
                                           VertexNode *VertexArray,OctNode *NodeArray,
-                                          int *validVexAddress,float *vvalue,
+                                          int VertexArray_sz,int *validVexAddress,float *vvalue,
                                           Point3D<float> *VertexBuffer)
 {
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
     int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
     int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
-    for(int i=offset;i<validEdgeArray_sz;++i){
+    for(int i=offset;i<validEdgeArray_sz;i+=stride){
         int owner=validEdgeArray[i].ownerNodeIdx;
         int kind=validEdgeArray[i].edgeKind;
         int orientation=kind>>2;
@@ -2644,6 +2949,7 @@ __global__ void generateIntersectionPoint(EdgeNode *validEdgeArray,int validEdge
 
         int v1=NodeArray[owner].vertices[idx[0]]-1;
         int v2=NodeArray[owner].vertices[idx[1]]-1;
+        if(v1 < 0 || v1 >= VertexArray_sz || v2 < 0 || v2 >= VertexArray_sz) continue;
         Point3D<float> p1=VertexArray[v1].pos,p2=VertexArray[v2].pos;
         float f1=vvalue[v1],f2=vvalue[v2];
         Point3D<float> isoPoint;
@@ -2663,7 +2969,7 @@ __global__ void generateSubdivideIntersectionPoint(EdgeNode *SubdivideValidEdgeA
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
     int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
     int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
-    for(int i=offset;i<SubdivideValidEdgeArray_sz;++i){
+    for(int i=offset;i<SubdivideValidEdgeArray_sz;i+=stride){
         int owner=SubdivideValidEdgeArray[i].ownerNodeIdx - NodeArray_sz;
         int kind=SubdivideValidEdgeArray[i].edgeKind;
         int orientation=kind>>2;
@@ -2701,7 +3007,7 @@ __global__ void generateSubdivideIntersectionPoint(EdgeNode *SubdivideValidEdgeA
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
     int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
     int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
-    for(int i=offset;i<SubdivideValidEdgeArray_sz;++i){
+    for(int i=offset;i<SubdivideValidEdgeArray_sz;i+=stride){
         int owner=SubdivideValidEdgeArray[i].ownerNodeIdx - NodeArray_sz;
         int kind=SubdivideValidEdgeArray[i].edgeKind;
         int orientation=kind>>2;
@@ -2726,9 +3032,9 @@ __global__ void generateSubdivideIntersectionPoint(EdgeNode *SubdivideValidEdgeA
 
 __global__ void generateTrianglePos(OctNode *NodeArray,int left,int right,
                                     int *triNums,int *cubeCatagory,
-                                    int *vexAddress,
+                                    int EdgeArray_sz,int *vexAddress,
                                     int *triAddress, int *TriangleBuffer,
-                                    FaceNode *FaceArray,int *hasSurfaceIntersection)
+                                    FaceNode *FaceArray,int FaceArray_sz,int *hasSurfaceIntersection)
 {
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
     int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
@@ -2755,9 +3061,13 @@ __global__ void generateTrianglePos(OctNode *NodeArray,int left,int right,
             edgeHasVertex[edgeIdx[2]]=1;
 
             int vertexIdx[3];
-            vertexIdx[0] = vexAddress[nowNode.edges[edgeIdx[0]] - 1];
-            vertexIdx[1] = vexAddress[nowNode.edges[edgeIdx[1]] - 1];
-            vertexIdx[2] = vexAddress[nowNode.edges[edgeIdx[2]] - 1];
+            int e0 = nowNode.edges[edgeIdx[0]] - 1;
+            int e1 = nowNode.edges[edgeIdx[1]] - 1;
+            int e2 = nowNode.edges[edgeIdx[2]] - 1;
+            if(e0 < 0 || e0 >= EdgeArray_sz || e1 < 0 || e1 >= EdgeArray_sz || e2 < 0 || e2 >= EdgeArray_sz) continue;
+            vertexIdx[0] = vexAddress[e0];
+            vertexIdx[1] = vexAddress[e1];
+            vertexIdx[2] = vexAddress[e2];
 
             TriangleBuffer[ nowTriangleBufferStart + j ] = vertexIdx[0];
             TriangleBuffer[ nowTriangleBufferStart + j + 1 ] = vertexIdx[1];
@@ -2773,10 +3083,13 @@ __global__ void generateTrianglePos(OctNode *NodeArray,int left,int right,
             if(mark){
                 parentNodeId=NodeArray[i].parent;
                 nowFace=nowNode.faces[j] - 1;
+                if(nowFace < 0 || nowFace >= FaceArray_sz) continue;
                 hasSurfaceIntersection[nowFace]=1;
-                while(FaceArray[nowFace].hasParentFace != -1){
+                while(nowFace >= 0 && nowFace < FaceArray_sz && FaceArray[nowFace].hasParentFace != -1){
+                    if(parentNodeId < 0) break;
                     nowFace=NodeArray[parentNodeId].faces[j] - 1;
                     parentNodeId = NodeArray[parentNodeId].parent;
+                    if(nowFace < 0 || nowFace >= FaceArray_sz) break;
                     hasSurfaceIntersection[nowFace]=1;
                 }
             }
@@ -2786,7 +3099,7 @@ __global__ void generateTrianglePos(OctNode *NodeArray,int left,int right,
 
 __global__ void generateSubdivideTrianglePos(OctNode *SubdivideArray,int left,int right,
                                              int *SubdivideTriNums,int *SubdivideCubeCatagory,
-                                             int *SubdivideVexAddress,
+                                             int SubdivideEdgeArray_sz,int *SubdivideVexAddress,
                                              int *SubdivideTriAddress, int *SubdivideTriangleBuffer)
 {
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
@@ -2807,9 +3120,13 @@ __global__ void generateSubdivideTrianglePos(OctNode *SubdivideArray,int left,in
             edgeIdx[2]=triangles[nowCubeCatagory][j+2];
 
             int vertexIdx[3];
-            vertexIdx[0] = SubdivideVexAddress[nowNode.edges[edgeIdx[0]] - 1];
-            vertexIdx[1] = SubdivideVexAddress[nowNode.edges[edgeIdx[1]] - 1];
-            vertexIdx[2] = SubdivideVexAddress[nowNode.edges[edgeIdx[2]] - 1];
+            int e0 = nowNode.edges[edgeIdx[0]] - 1;
+            int e1 = nowNode.edges[edgeIdx[1]] - 1;
+            int e2 = nowNode.edges[edgeIdx[2]] - 1;
+            if(e0 < 0 || e0 >= SubdivideEdgeArray_sz || e1 < 0 || e1 >= SubdivideEdgeArray_sz || e2 < 0 || e2 >= SubdivideEdgeArray_sz) continue;
+            vertexIdx[0] = SubdivideVexAddress[e0];
+            vertexIdx[1] = SubdivideVexAddress[e1];
+            vertexIdx[2] = SubdivideVexAddress[e2];
 
             SubdivideTriangleBuffer[ nowTriangleBufferStart + j ] = vertexIdx[0];
             SubdivideTriangleBuffer[ nowTriangleBufferStart + j + 1 ] = vertexIdx[1];
@@ -2820,7 +3137,7 @@ __global__ void generateSubdivideTrianglePos(OctNode *SubdivideArray,int left,in
 
 __global__ void generateSubdivideTrianglePos(EasyOctNode *SubdivideArray,int left,int right,
                                              int *SubdivideTriNums,int *SubdivideCubeCatagory,
-                                             int *SubdivideVexAddress,
+                                             int SubdivideEdgeArray_sz,int *SubdivideVexAddress,
                                              int *SubdivideTriAddress, int *SubdivideTriangleBuffer)
 {
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
@@ -2841,9 +3158,13 @@ __global__ void generateSubdivideTrianglePos(EasyOctNode *SubdivideArray,int lef
             edgeIdx[2]=triangles[nowCubeCatagory][j+2];
 
             int vertexIdx[3];
-            vertexIdx[0] = SubdivideVexAddress[nowNode.edges[edgeIdx[0]] - 1];
-            vertexIdx[1] = SubdivideVexAddress[nowNode.edges[edgeIdx[1]] - 1];
-            vertexIdx[2] = SubdivideVexAddress[nowNode.edges[edgeIdx[2]] - 1];
+            int e0 = nowNode.edges[edgeIdx[0]] - 1;
+            int e1 = nowNode.edges[edgeIdx[1]] - 1;
+            int e2 = nowNode.edges[edgeIdx[2]] - 1;
+            if(e0 < 0 || e0 >= SubdivideEdgeArray_sz || e1 < 0 || e1 >= SubdivideEdgeArray_sz || e2 < 0 || e2 >= SubdivideEdgeArray_sz) continue;
+            vertexIdx[0] = SubdivideVexAddress[e0];
+            vertexIdx[1] = SubdivideVexAddress[e1];
+            vertexIdx[2] = SubdivideVexAddress[e2];
 
             SubdivideTriangleBuffer[ nowTriangleBufferStart + j ] = vertexIdx[0];
             SubdivideTriangleBuffer[ nowTriangleBufferStart + j + 1 ] = vertexIdx[1];
@@ -2892,6 +3213,9 @@ __global__ void initFaceArray(OctNode *NodeArray,int left,int right,FaceNode *pr
 
         for(int j=0;j<6;++j){
             NodeOwnerKey[j]=0x7fffffff;
+        }
+        for(int j=0;j<6;++j){
+            NodeOwnerIdx[j]=-1;
         }
         for(int j=0;j<6;++j){
             for(int k=0;k<27;++k){
@@ -2984,7 +3308,7 @@ __global__ void maintainFaceNodePointer(FaceNode *FaceArray,int FaceArray_sz,
 
 __global__ void ProcessLeafNodesAtOtherDepth(OctNode *NodeArray,int left,int right,
                                              VertexNode *VertexArray, int VertexArray_sz, float *vvalue,
-                                             int *hasSurfaceIntersection)
+                                             int FaceArray_sz,int *hasSurfaceIntersection)
 {
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
     int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
@@ -3015,7 +3339,7 @@ __global__ void ProcessLeafNodesAtOtherDepth(OctNode *NodeArray,int left,int rig
         int hasIntersection=0;
         for(int j=0;j<6;++j){
             int fj = nowNode.faces[j];
-            if(fj > 0){
+            if(fj > 0 && fj <= FaceArray_sz){
                 // face indices are 1-based; assume hasSurfaceIntersection length equals FaceArray_sz on host
                 if(hasSurfaceIntersection[fj-1]){
                     hasIntersection=1;
@@ -3034,7 +3358,7 @@ struct ifSubdivide{
 };
 
 __global__ void precomputeSubdivideDepth(OctNode *SubdivideNode,int SubdivideNum,
-                                         int *DepthBuffer,
+                                         int *DepthBuffer,int NodeArray_sz,
                                          int *SubdivideDepthBuffer,
                                          int *SubdivideDepthNum)
 {
@@ -3043,7 +3367,15 @@ __global__ void precomputeSubdivideDepth(OctNode *SubdivideNode,int SubdivideNum
     int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
     for(int i=offset;i<SubdivideNum;i+=stride){
         int nowNodeId = SubdivideNode[i].neighs[13];
+        if(nowNodeId < 0 || nowNodeId >= NodeArray_sz){
+            SubdivideDepthBuffer[i] = -1;
+            continue;
+        }
         int depth = DepthBuffer[nowNodeId];
+        if(depth < 1 || depth > maxDepth){
+            SubdivideDepthBuffer[i] = -1;
+            continue;
+        }
         SubdivideDepthBuffer[i] = depth;
         SubdivideDepthNum[i + depth * SubdivideNum] = 1;
     }
@@ -3060,6 +3392,7 @@ __global__ void initFixedDepthNums(OctNode *SubdivideNode,int left,int right,
     int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
     offset += left;
     for(int i=offset;i<right;i+=stride) {
+        if(SubdivideDepthBuffer[i] < 1 || SubdivideDepthBuffer[i] > maxDepth) continue;
         int nodeNum=1;
         for(int depth=SubdivideDepthBuffer[i];depth <= maxDepth;++depth){
             fixedDepthNums[ (depth-1) * (right-left) + i - left] = nodeNum;
@@ -3090,6 +3423,7 @@ __global__ void wholeRebuildArray(OctNode *SubdivideNode,int left,int right,
     int finerSubdivideNum = right - left;
     for(int i=offset;i<right;i+=stride){
         int nowDepth = SubdivideDepthBuffer[i];
+        if(nowDepth < 1 || nowDepth > maxDepth) continue;
         int relativeId = i - left;
         int fixedDepthOffset = fixedDepthAddress[(nowDepth-1) * finerSubdivideNum + relativeId];
         int nowIdx = depthNodeAddress[nowDepth] + fixedDepthOffset;
@@ -3286,19 +3620,19 @@ __host__ void insertTriangle(Point3D<float> *VertexBuffer,const int &allVexNums,
     }
 }
 
-int main() {
+int main(int argc,char** argv) {
+    RuntimeOptions options;
+    if(!ParseArgs(argc, argv, options)){
+        return 1;
+    }
 //    char fileName[]="/home/davidxu/horse.npts";
 //    char outName[]="/home/davidxu/horse.ply";
-
-    char fileName[]="/home/davidxu/bunny.points.ply";
-    // char outName[]="/home/davidxu/bunny.ply";
-    char outName[] = "/home/bismasimtech/Desktop/bunny.ply";
-
-//    char fileName[]="/home/davidxu/eagle.points.ply";
-//    char outName[]="/home/davidxu/eagle.ply";
-
-//    char fileName[]="/home/davidxu/torso.points.ply";
-//    char outName[]="/home/davidxu/torso.ply";
+    printf("Runtime options: input=%s output=%s scale=%f compiled_depth=%d no_subdivide=%d clamp_dx=%d clamp_field=%d\n",
+           options.inputPath.c_str(), options.outputPath.c_str(), options.scaleFactor,
+           maxDepth_h, int(options.noSubdivide), int(options.clampDx), int(options.clampField));
+    printf("Smoothing options: solution_passes=%d solution_blend=%f field_passes=%d field_blend=%f\n",
+           options.smoothSolutionPasses, options.smoothSolutionBlend,
+           options.smoothFieldPasses, options.smoothFieldBlend);
 
     int NodeArrayCount_h[maxDepth_h+1];
     int BaseAddressArray[maxDepth_h+1];
@@ -3314,7 +3648,7 @@ int main() {
     double project_st=cpuSecond();
 
     // the number of nodes at maxDepth is very large, some maintaining of their info is time-consuming
-    pipelineBuildNodeArray(fileName,center,scale,count,NodeArray_sz,
+    pipelineBuildNodeArray(const_cast<char*>(options.inputPath.c_str()),options.scaleFactor,center,scale,count,NodeArray_sz,
                            NodeArrayCount_h,BaseAddressArray,
                            samplePoints_d,sampleNormals_d,PointToNodeArrayD,NodeArray );
 
@@ -3561,6 +3895,22 @@ int main() {
                        dot_F_F,dot_F_D2F,
                        d_x);
     cudaFree(Divergence);
+    AnalyzeDeviceArray("d_x", d_x, NodeArray_sz, options.clampDxAbs, options.clampDx);
+    if(options.smoothSolutionPasses > 0 && options.smoothSolutionBlend > 0.0f){
+        float *smoothedDx = NULL;
+        nByte = 1ll * sizeof(float) * NodeArray_sz;
+        CHECK(cudaMalloc((float**)&smoothedDx, nByte));
+        for(int pass=0; pass<options.smoothSolutionPasses; ++pass){
+            smoothNodeSolutionAtDepth<<<grid,block>>>(NodeArray,BaseAddressArray[maxDepth_h],NodeArray_sz,
+                                                      d_x,smoothedDx,options.smoothSolutionBlend);
+            getLastCudaError("smoothNodeSolutionAtDepth kernel launch");
+            checkCudaErrors(cudaDeviceSynchronize());
+            CHECK(cudaMemcpy(d_x + BaseAddressArray[maxDepth_h], smoothedDx + BaseAddressArray[maxDepth_h],
+                             sizeof(float) * (NodeArray_sz - BaseAddressArray[maxDepth_h]), cudaMemcpyDeviceToDevice));
+        }
+        cudaFree(smoothedDx);
+        AnalyzeDeviceArray("d_x_smoothed", d_x, NodeArray_sz, options.clampDxAbs, false);
+    }
 
     double mid5=cpuSecond();
     printf("GPU Laplacian Iteration takes:%lfs\n",mid5-mid4);
@@ -3572,21 +3922,22 @@ int main() {
     CHECK(cudaMalloc((float**)&pointValue,nByte));
     CHECK(cudaMemset(pointValue,0,nByte));
 
-    grid=(32,32);
-    block=(32,32);
+    grid=dim3(32);
+    block=dim3(32);
     calculatePointsImplicitFunctionValue<<<grid,grid>>>(samplePoints_d,PointToNodeArrayD,count,BaseAddressArray[maxDepth_h],
                                                          NodeArray,d_x,
                                                          EncodedNodeIdxInFunction,baseFunctions_d,
                                                          pointValue);
     getLastCudaError("calculatePointsImplicitFunctionValue kernel launch");
     checkCudaErrors(cudaDeviceSynchronize());
+    AnalyzeDeviceArray("pointValue", pointValue, count, options.clampFieldAbs, options.clampField);
 
         thrust::device_ptr<float> pointValue_ptr=thrust::device_pointer_cast<float>(pointValue);
         { int _curDev=-1, _devCount=0; cudaGetDevice(&_curDev); cudaGetDeviceCount(&_devCount); 
             checkCudaErrors(cudaSetDevice(_curDev));
             printf("DEBUG: before thrust::reduce(pointValue) device=%d device_count=%d count=%d\n", _curDev, _devCount, count); }
         float isoValue=thrust::reduce(thrust::cuda::par, pointValue_ptr,pointValue_ptr+count, 0.0f);
-    cudaDeviceSynchronize();
+    checkCudaErrors(cudaDeviceSynchronize());
     isoValue/=count;
 
     double mid6 = cpuSecond();
@@ -3615,8 +3966,8 @@ int main() {
     nByte = 1ll * sizeof(VertexNode) * 8 * NodeArray_sz;
     CHECK(cudaMalloc((VertexNode**)&preVertexArray,nByte));
     CHECK(cudaMemset(preVertexArray,0,nByte));
-    grid=(32,32);
-    block=(32,32);
+    grid=dim3(32);
+    block=dim3(32);
     initVertexOwner<<<grid,block>>>(NodeArray,0,NodeArray_sz,
                                     preVertexArray,
                                     DepthBuffer,CenterBuffer);
@@ -3630,7 +3981,7 @@ int main() {
     thrust::device_ptr<VertexNode> preVertexArray_ptr=thrust::device_pointer_cast<VertexNode>(preVertexArray);
     thrust::device_ptr<VertexNode> VertexArray_ptr=thrust::device_pointer_cast<VertexNode>(VertexArray);
     thrust::device_ptr<VertexNode> VertexArray_end=thrust::copy_if(preVertexArray_ptr,preVertexArray_ptr+8*NodeArray_sz,VertexArray_ptr,validVertex());
-    cudaDeviceSynchronize();
+    checkCudaErrors(cudaDeviceSynchronize());
 
     cudaFree(preVertexArray);
 
@@ -3639,7 +3990,8 @@ int main() {
     maintainVertexNodePointerNonAtomic<<<grid,block>>>(VertexArray,VertexArray_sz,
                                                        NodeArray,
                                                        DepthBuffer,CenterBuffer);
-    cudaDeviceSynchronize();
+    getLastCudaError("maintainVertexNodePointerNonAtomic kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
 //    OctNode *a=(OctNode *)malloc(sizeof(OctNode)*NodeArray_sz);
 //    cudaMemcpy(a,NodeArray,sizeof(OctNode)*(BaseAddressArray[maxDepth_h]+NodeArrayCount_h[maxDepth_h]),cudaMemcpyDeviceToHost);
@@ -3681,7 +4033,8 @@ int main() {
     initEdgeArray<<<grid,block>>>(NodeArray,BaseAddressArray[maxDepth_h],NodeArray_sz,
                                   preEdgeArray,
                                   DepthBuffer,CenterBuffer);
-    cudaDeviceSynchronize();
+    getLastCudaError("initEdgeArray kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     EdgeNode *EdgeArray=NULL;
 //    nByte = 1ll * sizeof(VertexNode) * 12 * NodeDNum;
@@ -3690,7 +4043,7 @@ int main() {
     thrust::device_ptr<EdgeNode> preEdgeArray_ptr=thrust::device_pointer_cast<EdgeNode>(preEdgeArray);
     thrust::device_ptr<EdgeNode> EdgeArray_ptr=thrust::device_pointer_cast<EdgeNode>(EdgeArray);
     thrust::device_ptr<EdgeNode> EdgeArray_end=thrust::copy_if(preEdgeArray_ptr,preEdgeArray_ptr+12*NodeDNum,EdgeArray_ptr,validEdge());
-    cudaDeviceSynchronize();
+    checkCudaErrors(cudaDeviceSynchronize());
 
     cudaFree(preEdgeArray);
 
@@ -3699,7 +4052,8 @@ int main() {
     maintainEdgeNodePointer<<<grid,block>>>(EdgeArray,EdgeArray_sz,
                                             NodeArray,
                                             DepthBuffer,CenterBuffer);
-    cudaDeviceSynchronize();
+    getLastCudaError("maintainEdgeNodePointer kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     double mid8=cpuSecond();
     printf("EdgeArray_sz:%d\nGPU build EdgeArray takes:%lfs\n",EdgeArray_sz,mid8-mid7);
@@ -3714,7 +4068,8 @@ int main() {
     CHECK(cudaMemset(preFaceArray,-1,nByte));
 
     initFaceArray<<<grid,block>>>(NodeArray,0,NodeArray_sz,preFaceArray,DepthBuffer,CenterBuffer);
-    cudaDeviceSynchronize();
+    getLastCudaError("initFaceArray kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     FaceNode *FaceArray = NULL;
 //    nByte = 1ll * sizeof(FaceNode) * 6 * NodeArray_sz;
@@ -3723,7 +4078,7 @@ int main() {
     thrust::device_ptr<FaceNode> preFaceArray_ptr=thrust::device_pointer_cast<FaceNode>(preFaceArray);
     thrust::device_ptr<FaceNode> FaceArray_ptr=thrust::device_pointer_cast<FaceNode>(FaceArray);
     thrust::device_ptr<FaceNode> FaceArray_end=thrust::copy_if(preFaceArray_ptr,preFaceArray_ptr+6*NodeArray_sz,FaceArray_ptr,validFace());
-    cudaDeviceSynchronize();
+    checkCudaErrors(cudaDeviceSynchronize());
 
     int FaceArray_sz = FaceArray_end - FaceArray_ptr;
 
@@ -3732,7 +4087,8 @@ int main() {
     maintainFaceNodePointer<<<grid,block>>>(FaceArray,FaceArray_sz,
                                             NodeArray,
                                             DepthBuffer,CenterBuffer);
-    cudaDeviceSynchronize();
+    getLastCudaError("maintainFaceNodePointer kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     double mid_insert=cpuSecond();
     printf("FaceArray_sz:%d\nGPU build FaceArray takes:%lfs\n",FaceArray_sz,mid_insert-mid8);
@@ -3755,7 +4111,24 @@ int main() {
                                                        NodeArray,d_x,
                                                        EncodedNodeIdxInFunction,baseFunctions_d,
                                                        vvalue,isoValue);
-    cudaDeviceSynchronize();
+    getLastCudaError("computeVertexImplicitFunctionValue kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
+    AnalyzeDeviceArray("vvalue", vvalue, VertexArray_sz, options.clampFieldAbs, options.clampField);
+    if(options.smoothFieldPasses > 0 && options.smoothFieldBlend > 0.0f){
+        float *smoothedVvalue = NULL;
+        nByte = 1ll * sizeof(float) * VertexArray_sz;
+        CHECK(cudaMalloc((float**)&smoothedVvalue, nByte));
+        for(int pass=0; pass<options.smoothFieldPasses; ++pass){
+            smoothVertexImplicitFunctionValue<<<grid,block>>>(VertexArray,VertexArray_sz,
+                                                              NodeArray,vvalue,smoothedVvalue,
+                                                              options.smoothFieldBlend);
+            getLastCudaError("smoothVertexImplicitFunctionValue kernel launch");
+            checkCudaErrors(cudaDeviceSynchronize());
+            CHECK(cudaMemcpy(vvalue, smoothedVvalue, sizeof(float) * VertexArray_sz, cudaMemcpyDeviceToDevice));
+        }
+        cudaFree(smoothedVvalue);
+        AnalyzeDeviceArray("vvalue_smoothed", vvalue, VertexArray_sz, options.clampFieldAbs, false);
+    }
 
     double mid9=cpuSecond();
     printf("Compute vertex implicit function value takes:%lfs\n",mid9-mid_insert);
@@ -3768,8 +4141,10 @@ int main() {
 
     generateVexNums<<<grid,block>>>(EdgeArray,EdgeArray_sz,
                                     NodeArray,vvalue,
+                                    VertexArray_sz,
                                     vexNums);
-    cudaDeviceSynchronize();
+    getLastCudaError("generateVexNums kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     int *vexAddress=NULL;
 //    nByte = 1ll * sizeof(int) * EdgeArray_sz;
@@ -3780,7 +4155,7 @@ int main() {
     thrust::device_ptr<int> vexAddress_ptr=thrust::device_pointer_cast<int>(vexAddress);
 
     thrust::exclusive_scan(vexNums_ptr,vexNums_ptr+EdgeArray_sz,vexAddress_ptr);
-    cudaDeviceSynchronize();
+    checkCudaErrors(cudaDeviceSynchronize());
 
     double mid10=cpuSecond();
     printf("Compute vexAddress takes:%lfs\n",mid10-mid9);
@@ -3799,8 +4174,10 @@ int main() {
     generateTriNums<<<grid,block>>>(NodeArray,
                                     BaseAddressArray[maxDepth_h],NodeArray_sz,
                                     vvalue,
+                                    VertexArray_sz,
                                     triNums,cubeCatagory);
-    cudaDeviceSynchronize();
+    getLastCudaError("generateTriNums kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     int *triAddress=NULL;
 //    nByte = 1ll * sizeof(int) * NodeDNum;
@@ -3811,7 +4188,7 @@ int main() {
     thrust::device_ptr<int> triAddress_ptr=thrust::device_pointer_cast<int>(triAddress);
 
     thrust::exclusive_scan(triNums_ptr,triNums_ptr+NodeDNum,triAddress_ptr);
-    cudaDeviceSynchronize();
+    checkCudaErrors(cudaDeviceSynchronize());
 
     double mid11=cpuSecond();
     printf("Compute triAddress takes:%lfs\n",mid11-mid10);
@@ -3834,7 +4211,7 @@ int main() {
     thrust::device_ptr<EdgeNode> validEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(validEdgeArray);
     EdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(EdgeArray);
     thrust::device_ptr<EdgeNode> validEdgeArray_end = thrust::copy_if(EdgeArray_ptr,EdgeArray_ptr+EdgeArray_sz,vexNums_ptr,validEdgeArray_ptr,validVexNums());
-    cudaDeviceSynchronize();
+    checkCudaErrors(cudaDeviceSynchronize());
 
     int validEdgeArray_sz = validEdgeArray_end - validEdgeArray_ptr;
     assert(allVexNums == validEdgeArray_sz);
@@ -3844,19 +4221,21 @@ int main() {
     CHECK(cudaMalloc((int**)&validVexAddress,nByte));
     thrust::device_ptr<int> validVexAddress_ptr = thrust::device_pointer_cast<int>(validVexAddress);
     thrust::device_ptr<int> validVexAddress_end = thrust::copy_if(vexAddress_ptr,vexAddress_ptr + EdgeArray_sz, vexNums_ptr,validVexAddress_ptr,validVexNums());
-    cudaDeviceSynchronize();
+    checkCudaErrors(cudaDeviceSynchronize());
 
     int validVexAddress_sz = validVexAddress_end - validVexAddress_ptr;
     assert(allVexNums == validVexAddress_sz);
 
-    grid = (std::min(allVexNums / 1024 , 32) ,allVexNums/32768);
+    grid = dim3(std::max(1, std::min((allVexNums + int(block.x) - 1) / int(block.x), 1024)));
     generateIntersectionPoint<<<grid,block>>>(validEdgeArray,allVexNums,
                                               VertexArray,NodeArray,
+                                              VertexArray_sz,
                                               validVexAddress,vvalue,
                                               VertexBuffer);
-    cudaDeviceSynchronize();
+    getLastCudaError("generateIntersectionPoint kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
-    grid = (32,32);
+    grid = dim3(32);
 
     double mid12=cpuSecond();
     printf("Generate interpolate vertices takes:%lfs\n",mid12-mid11);
@@ -3875,10 +4254,11 @@ int main() {
 
     generateTrianglePos<<<grid,block>>>(NodeArray,BaseAddressArray[maxDepth_h],NodeArray_sz,
                                         triNums,cubeCatagory,
-                                        vexAddress,
+                                        EdgeArray_sz,vexAddress,
                                         triAddress,TriangleBuffer,
-                                        FaceArray,hasSurfaceIntersection);
-    cudaDeviceSynchronize();
+                                        FaceArray,FaceArray_sz,hasSurfaceIntersection);
+    getLastCudaError("generateTrianglePos kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     double mid13=cpuSecond();
     printf("Process Triangle indices takes:%lfs\n",mid13-mid12);
@@ -3889,6 +4269,15 @@ int main() {
     insertTriangle(VertexBuffer,allVexNums,
                    TriangleBuffer,allTriNums,
                    mesh);
+
+    if(options.noSubdivide){
+        printf("Skipping subdivide path due to --no-subdivide\n");
+        printf("DEBUG: total triangles so far: %d\n", mesh.triangleCount());
+        int ply_ret = WriteMesh(options.outputPath.c_str(), mesh, center, scale);
+        double endTime = cpuSecond();
+        printf("The whole project takes %lfs (including I/O)\n",endTime-project_st);
+        return ply_ret ? 0 : 1;
+    }
 
     // ----------------------------------------------------
 
@@ -3931,8 +4320,10 @@ int main() {
 
     ProcessLeafNodesAtOtherDepth<<<grid,block>>>(NodeArray,0,BaseAddressArray[maxDepth_h],
                                                  VertexArray, VertexArray_sz, vvalue,
+                                                 FaceArray_sz,
                                                  hasSurfaceIntersection);
-    cudaDeviceSynchronize();
+    getLastCudaError("ProcessLeafNodesAtOtherDepth kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     cudaFree(VertexArray);
     cudaFree(EdgeArray);
@@ -3960,7 +4351,7 @@ int main() {
     thrust::device_ptr<OctNode> NodeArray_ptr=thrust::device_pointer_cast<OctNode>(NodeArray);
     thrust::device_ptr<OctNode> SubdivideNode_ptr=thrust::device_pointer_cast<OctNode>(SubdivideNode);
     thrust::device_ptr<OctNode> SubdivideNode_end=thrust::copy_if(NodeArray_ptr,NodeArray_ptr+BaseAddressArray[maxDepth_h],SubdivideNode_ptr,ifSubdivide());
-    cudaDeviceSynchronize();
+    checkCudaErrors(cudaDeviceSynchronize());
 
     int SubdivideNum = SubdivideNode_end - SubdivideNode_ptr;
 
@@ -3978,21 +4369,27 @@ int main() {
     CHECK(cudaMemset(SubdivideDepthNum,0,nByte));
 
     precomputeSubdivideDepth<<<grid,block>>>(SubdivideNode,SubdivideNum,
-                                             DepthBuffer,
+                                             DepthBuffer,NodeArray_sz,
                                              SubdivideDepthBuffer,
                                              SubdivideDepthNum);
-    cudaDeviceSynchronize();
+    getLastCudaError("precomputeSubdivideDepth kernel launch");
+    checkCudaErrors(cudaDeviceSynchronize());
 
     int SubdivideDepthCount[maxDepth_h+1];
 
-    thrust::device_ptr<int> SubdivideDepthNum_ptr = thrust::device_pointer_cast<int>(SubdivideDepthNum);
-    for(int i=0;i<=maxDepth_h;++i){
-                { int _curDev=-1, _devCount=0; cudaGetDevice(&_curDev); cudaGetDeviceCount(&_devCount); 
-                    checkCudaErrors(cudaSetDevice(_curDev));
-                    printf("DEBUG: before thrust::reduce(SubdivideDepthNum) device=%d device_count=%d i=%d SubdivideNum=%d\n", _curDev, _devCount, i, SubdivideNum); }
-        SubdivideDepthCount[i]=thrust::reduce(thrust::cuda::par, SubdivideDepthNum_ptr + i*SubdivideNum,SubdivideDepthNum_ptr + (i+1)*SubdivideNum, 0);
+    int *SubdivideDepthNum_h = (int*)malloc(nByte);
+    if(!SubdivideDepthNum_h){
+        fprintf(stderr, "failed to allocate host buffer for SubdivideDepthNum\n");
+        exit(EXIT_FAILURE);
     }
-    cudaDeviceSynchronize();
+    CHECK(cudaMemcpy(SubdivideDepthNum_h, SubdivideDepthNum, nByte, cudaMemcpyDeviceToHost));
+    for(int i=0;i<=maxDepth_h;++i){
+        int sum = 0;
+        int base = i * SubdivideNum;
+        for(int j=0;j<SubdivideNum;++j) sum += SubdivideDepthNum_h[base + j];
+        SubdivideDepthCount[i] = sum;
+    }
+    free(SubdivideDepthNum_h);
 
     cudaFree(SubdivideDepthNum);
 
@@ -4251,6 +4648,7 @@ int main() {
         generateTriNums<<<grid,block>>>(SubdivideArray,
                                         fixedDepthNodeAddress[maxDepth_h],SubdivideArray_sz,
                                         SubdivideVvalue,
+                                        SubdivideVertexArray_sz,
                                         SubdivideTriNums,SubdivideCubeCatagory);
         cudaDeviceSynchronize();
 
@@ -4311,7 +4709,7 @@ int main() {
 
         generateSubdivideTrianglePos<<<grid,block>>>(SubdivideArray,fixedDepthNodeAddress[maxDepth_h],SubdivideArray_sz,
                                                      SubdivideTriNums,SubdivideCubeCatagory,
-                                                     SubdivideVexAddress,
+                                                     SubdivideEdgeArray_sz,SubdivideVexAddress,
                                                      SubdivideTriAddress,SubdivideTriangleBuffer);
         cudaDeviceSynchronize();
 
@@ -4356,25 +4754,27 @@ int main() {
         initFixedDepthNums<<<grid, block>>>(SubdivideNode, finerDepthStart, finerDepthStart + finerSubdivideNum,
                                             SubdivideDepthBuffer,
                                             fixedDepthNums);
-        cudaDeviceSynchronize();
+        getLastCudaError("initFixedDepthNums kernel launch");
+        checkCudaErrors(cudaDeviceSynchronize());
 
-        thrust::device_ptr<int> fixedDepthNums_ptr = thrust::device_pointer_cast<int>(fixedDepthNums);
-                { int _curDev=-1, _devCount=0; cudaGetDevice(&_curDev); cudaGetDeviceCount(&_devCount); 
-                    checkCudaErrors(cudaSetDevice(_curDev));
-                    printf("DEBUG: before thrust::reduce(fixedDepthNums) device=%d device_count=%d range=%d\n", _curDev, _devCount, finerSubdivideNum * maxDepth_h); }
-                int rebuildNums = thrust::reduce(thrust::cuda::par, fixedDepthNums_ptr, fixedDepthNums_ptr + finerSubdivideNum * maxDepth_h, 0);
-        cudaDeviceSynchronize();
+        int fixedDepthNumsCount = finerSubdivideNum * maxDepth_h;
+        int *fixedDepthNums_h = (int*)malloc(sizeof(int) * fixedDepthNumsCount);
+        if(!fixedDepthNums_h){
+            fprintf(stderr, "failed to allocate host buffer for fixedDepthNums\n");
+            exit(EXIT_FAILURE);
+        }
+        CHECK(cudaMemcpy(fixedDepthNums_h, fixedDepthNums, sizeof(int) * fixedDepthNumsCount, cudaMemcpyDeviceToHost));
+        int rebuildNums = 0;
+        for(int idx=0; idx<fixedDepthNumsCount; ++idx) rebuildNums += fixedDepthNums_h[idx];
 
         int depthNodeCount[maxDepth_h + 1];
         depthNodeCount[0] = 0;
         for (int depth = 1; depth <= maxDepth_h; ++depth) {
-                        { int _curDev=-1, _devCount=0; cudaGetDevice(&_curDev); cudaGetDeviceCount(&_devCount); 
-                            checkCudaErrors(cudaSetDevice(_curDev));
-                            printf("DEBUG: before thrust::reduce(fixedDepthNums partial) device=%d device_count=%d depth=%d\n", _curDev, _devCount, depth); }
-                        depthNodeCount[depth] = thrust::reduce(thrust::cuda::par, fixedDepthNums_ptr + (depth - 1) * finerSubdivideNum,
-                            fixedDepthNums_ptr + depth * finerSubdivideNum, 0);
+            int sum = 0;
+            int base = (depth - 1) * finerSubdivideNum;
+            for(int idx=0; idx<finerSubdivideNum; ++idx) sum += fixedDepthNums_h[base + idx];
+            depthNodeCount[depth] = sum;
         }
-        cudaDeviceSynchronize();
 
         int depthNodeAddress[maxDepth_h + 1];
         depthNodeAddress[0] = 0;
@@ -4393,13 +4793,22 @@ int main() {
         nByte = 1ll * sizeof(int) * finerSubdivideNum * maxDepth_h;
         CHECK(cudaMalloc((int **) &fixedDepthAddress, nByte));
         CHECK(cudaMemset(fixedDepthAddress, 0, nByte));
-        for (int depth = 1; depth <= maxDepth_h; ++depth) {
-            thrust::device_ptr<int> fixedDepthAddress_ptr = thrust::device_pointer_cast<int>(
-                    fixedDepthAddress + (depth - 1) * finerSubdivideNum);
-            thrust::exclusive_scan(fixedDepthNums_ptr + (depth - 1) * finerSubdivideNum,
-                                   fixedDepthNums_ptr + depth * finerSubdivideNum, fixedDepthAddress_ptr);
-            cudaDeviceSynchronize();
+        int *fixedDepthAddress_h = (int*)malloc(nByte);
+        if(!fixedDepthAddress_h){
+            fprintf(stderr, "failed to allocate host buffer for fixedDepthAddress\n");
+            exit(EXIT_FAILURE);
         }
+        for (int depth = 1; depth <= maxDepth_h; ++depth) {
+            int running = 0;
+            int base = (depth - 1) * finerSubdivideNum;
+            for(int idx=0; idx<finerSubdivideNum; ++idx){
+                fixedDepthAddress_h[base + idx] = running;
+                running += fixedDepthNums_h[base + idx];
+            }
+        }
+        CHECK(cudaMemcpy(fixedDepthAddress, fixedDepthAddress_h, nByte, cudaMemcpyHostToDevice));
+        free(fixedDepthAddress_h);
+        free(fixedDepthNums_h);
 
         EasyOctNode *RebuildArray = NULL;
         long long nBytell = 1ll * sizeof(EasyOctNode) * rebuildNums;
@@ -4431,7 +4840,8 @@ int main() {
                                            RebuildArray,
                                            RebuildDepthBuffer, RebuildCenterBuffer,
                                            ReplaceNodeId, IsRoot);
-        cudaDeviceSynchronize();
+        getLastCudaError("wholeRebuildArray kernel launch");
+        checkCudaErrors(cudaDeviceSynchronize());
 
 
         for (int j = finerDepth; j <= maxDepth_h; ++j) {
@@ -4603,6 +5013,7 @@ int main() {
         generateTriNums<<<grid, block>>>(RebuildArray,
                                          depthNodeAddress[maxDepth_h], rebuildNums,
                                          RebuildVvalue,
+                                         RebuildVertexArray_sz,
                                          RebuildTriNums, RebuildCubeCatagory);
         cudaDeviceSynchronize();
 
@@ -4678,7 +5089,7 @@ int main() {
 
         generateSubdivideTrianglePos<<<grid, block>>>(RebuildArray, depthNodeAddress[maxDepth_h], rebuildNums,
                                                       RebuildTriNums, RebuildCubeCatagory,
-                                                      RebuildVexAddress,
+                                                      RebuildEdgeArray_sz,RebuildVexAddress,
                                                       RebuildTriAddress, RebuildTriangleBuffer);
         cudaDeviceSynchronize();
 
@@ -4708,12 +5119,7 @@ int main() {
     // Print number of triangles created so far
     printf("DEBUG: total triangles so far: %d\n", mesh.triangleCount());
 
-    int ply_ret = PlyWriteTriangles(outName,&mesh, PLY_ASCII,center,scale,NULL,0);
-    if(!ply_ret){
-        printf("ERROR: PlyWriteTriangles failed to open or write %s\n", outName);
-    } else {
-        printf("PlyWriteTriangles succeeded: wrote %d triangles to %s\n", mesh.triangleCount(), outName);
-    }
+    int ply_ret = WriteMesh(options.outputPath.c_str(), mesh, center, scale);
 
     double mid16 = cpuSecond();
     printf("Output ply files takes %lfs\n",mid16-mid15);
